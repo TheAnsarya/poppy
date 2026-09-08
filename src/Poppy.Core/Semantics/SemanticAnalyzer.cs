@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 // SemanticAnalyzer.cs - Semantic Analysis Phase
 // Poppy Compiler - Multi-system Assembly Compiler
 // ============================================================================
@@ -62,6 +62,7 @@ public sealed class SemanticAnalyzer : IAstVisitor<object?> {
 	/// </summary>
 	public IReadOnlyList<SemanticError> Errors => _errors;
 
+
 	/// <summary>
 	/// Gets whether analysis encountered any errors.
 	/// </summary>
@@ -120,6 +121,10 @@ public sealed class SemanticAnalyzer : IAstVisitor<object?> {
 		CurrentAddress = 0;
 		_pass = 0;
 		_profile = TargetResolver.TryGetProfile(target);
+		// Match the code generator (which creates its processor state in its own
+		// constructor) so REP/SEP tracking is active even before any target
+		// directive (.snes/.lorom/...) is seen in the source (issue #376 case 3).
+		ProcessorState = _profile?.CreateProcessorState();
 	}
 
 	/// <summary>
@@ -127,9 +132,16 @@ public sealed class SemanticAnalyzer : IAstVisitor<object?> {
 	/// </summary>
 	/// <param name="program">The program to analyze.</param>
 	public void Analyze(ProgramNode program) {
+		// Pass 0: pre-register EQU/.define constant definitions so the sizing
+		// pass (pass 1) resolves forward-referenced constants. Without this,
+		// "lda FOO" before "FOO = $43" sizes as Absolute (3 bytes) instead of
+		// the emitted ZeroPage (2), drifting every later label by +1 per use
+		// (the z80_mem.pasm G8 wild-jump root).
+		PreRegisterConstants(program);
 		// First pass: collect definitions
 		_pass = 1;
 		CurrentAddress = 0;
+		CurrentBank = -1;
 		program.Accept(this);
 
 		// Validate all symbols are defined (skip register names for register-based architectures)
@@ -146,12 +158,54 @@ public sealed class SemanticAnalyzer : IAstVisitor<object?> {
 		var macroErrorsBeforePass2 = _macroExpander.Errors.Count;
 		_pass = 2;
 		CurrentAddress = 0;
+		CurrentBank = -1;
 		program.Accept(this);
 
 		// Collect any errors from pass 2 (e.g., anonymous label resolution)
 		_errors.AddRange(SymbolTable.Errors.Skip(_errors.Count));
 		for (var i = macroErrorsBeforePass2; i < _macroExpander.Errors.Count; i++) {
 			_errors.Add(_macroExpander.Errors[i]);
+		}
+	}
+
+	/// <summary>
+	/// Pre-registers EQU constant definitions before the sizing pass so
+	/// forward-referenced constants (a constant used before its "= expr" line)
+	/// still size as the code generator will emit them. Without this the sizing
+	/// pass falls back to the parser's Absolute mode for such operands, sizing
+	/// them one byte too large and drifting every later label by +1 per use.
+	/// Only top-level "=" (equ) definitions are pre-registered: .define is
+	/// conditional-aware (.ifdef guards) so it must stay in pass 1's in-order
+	/// flow, and definitions whose value references a not-yet-defined constant
+	/// are likewise left to pass 1.
+	/// </summary>
+	private void PreRegisterConstants(ProgramNode program) {
+		PreRegisterConstants(program.Statements);
+	}
+
+	private void PreRegisterConstants(IEnumerable<StatementNode> statements) {
+		foreach (var statement in statements) {
+			switch (statement) {
+				case DirectiveNode dir when dir.Name.Equals("equ", StringComparison.OrdinalIgnoreCase):
+					if (dir.Arguments.Count >= 2
+						&& dir.Arguments[0] is IdentifierNode id
+						&& !SymbolTable.TryGetSymbol(id.Name, out _)) {
+						var value = EvaluateExpression(dir.Arguments[1]);
+						if (value.HasValue) {
+							SymbolTable.Define(id.Name, SymbolType.Constant, value, dir.Location);
+						}
+					}
+					break;
+				case ConditionalNode conditional:
+					PreRegisterConstants(conditional.ThenBlock);
+					foreach (var (_, block) in conditional.ElseIfBranches) {
+						PreRegisterConstants(block);
+					}
+					if (conditional.ElseBlock is not null) {
+						PreRegisterConstants(conditional.ElseBlock);
+					}
+					break;
+			}
 		}
 	}
 
@@ -175,11 +229,14 @@ public sealed class SemanticAnalyzer : IAstVisitor<object?> {
 				// Named anonymous labels (+name)
 				SymbolTable.DefineNamedAnonymousLabel(node.Name, CurrentAddress, node.Location);
 			} else {
-				SymbolTable.Define(
+				var symbol = SymbolTable.Define(
 					node.Name,
 					SymbolType.Label,
 					CurrentAddress,
 					node.Location);
+				// Record the bank so cross-bank long references (jml/jsl/.dl)
+				// can encode the label's bank byte
+				symbol.Bank = CurrentBank;
 			}
 		}
 
@@ -793,7 +850,15 @@ public sealed class SemanticAnalyzer : IAstVisitor<object?> {
 
 		var value = EvaluateExpression(node.Arguments[0]);
 		if (value.HasValue) {
-			CurrentAddress = value.Value;
+			// 24-bit .org on banked targets (e.g., SNES LoROM $018000):
+			// set the current bank and bank-local address consistently
+			if (_profile is not null
+				&& _profile.TryDecomposeBankedAddress(value.Value, out var bank, out var offset)) {
+				CurrentBank = bank;
+				CurrentAddress = offset;
+			} else {
+				CurrentAddress = value.Value;
+			}
 		}
 	}
 
@@ -869,6 +934,13 @@ public sealed class SemanticAnalyzer : IAstVisitor<object?> {
 		}
 
 		var value = EvaluateExpression(node.Arguments[1]);
+		// Constants pre-registered by the forward-reference pre-pass are
+		// already defined with their value; re-defining here would raise the
+		// duplicate-symbol error.
+		if (SymbolTable.TryGetSymbol(nameNode.Name, out var existing)
+			&& existing is not null && existing.IsDefined && existing.Type == SymbolType.Constant) {
+			return;
+		}
 		SymbolTable.Define(nameNode.Name, SymbolType.Constant, value, node.Location);
 	}
 
@@ -1212,6 +1284,17 @@ public sealed class SemanticAnalyzer : IAstVisitor<object?> {
 			return 2; // opcode + 1 byte relative offset
 		}
 
+		// Use the encoding table size when the addressing mode is unambiguous.
+		// This handles 65816 mnemonics whose operand size differs from the mode's
+		// usual size (e.g., jml/jsl encode 3 operand bytes even in Absolute mode).
+		if (Target == TargetArchitecture.WDC65816
+			&& node.SizeSuffix is null
+			&& effectiveMode != AddressingMode.Immediate
+			&& sizeProfile is not null
+			&& sizeProfile.Encoder.TryEncode(mnemonic, effectiveMode, out var fixedEncoding)) {
+			return fixedEncoding.Size;
+		}
+
 		// Base opcode is 1 byte
 		int size = 1;
 
@@ -1224,7 +1307,8 @@ public sealed class SemanticAnalyzer : IAstVisitor<object?> {
 	/// <summary>
 	/// Tries to get a constant value from an operand expression without side effects.
 	/// Only returns a value for numeric literals and simple constant expressions
-	/// (EQU-defined constants). Does not resolve labels or anonymous references.
+	/// (EQU-defined constants and arithmetic on them). Does not resolve labels or
+	/// anonymous references.
 	/// </summary>
 	private long? TryGetConstantOperandValue(ExpressionNode operand) {
 		if (operand is NumberLiteralNode num) {
@@ -1237,6 +1321,53 @@ public sealed class SemanticAnalyzer : IAstVisitor<object?> {
 			symbol is not null && symbol.IsDefined &&
 			symbol.Type == SymbolType.Constant && symbol.Value.HasValue) {
 			return symbol.Value.Value;
+		}
+
+		// Constant-only unary expressions (e.g. -CONST, >CONST, ^CONST).
+		// Kept parallel with EvaluateUnary, but never resolves labels.
+		if (operand is UnaryExpressionNode unary) {
+			var unaryValue = TryGetConstantOperandValue(unary.Operand);
+			if (!unaryValue.HasValue) return null;
+			return unary.Operator switch {
+				UnaryOperator.Negate => -unaryValue.Value,
+				UnaryOperator.BitwiseNot => ~unaryValue.Value,
+				UnaryOperator.LogicalNot => unaryValue.Value == 0 ? 1 : 0,
+				UnaryOperator.LowByte => unaryValue.Value & 0xff,
+				UnaryOperator.HighByte => (unaryValue.Value >> 8) & 0xff,
+				UnaryOperator.BankByte => (unaryValue.Value >> 16) & 0xff,
+				_ => null
+			};
+		}
+
+		// Constant-only binary expressions (e.g. CONST+1, CONST*2). Without this,
+		// the layout pass sizes e.g. "lda CONST+1" as Absolute (3 bytes) while the
+		// code generator optimizes it to ZeroPage (2 bytes), so every later label
+		// and .word reference drifts by one byte per occurrence (issue #376).
+		if (operand is BinaryExpressionNode binary) {
+			var left = TryGetConstantOperandValue(binary.Left);
+			var right = TryGetConstantOperandValue(binary.Right);
+			if (!left.HasValue || !right.HasValue) return null;
+			return binary.Operator switch {
+				BinaryOperator.Add => left.Value + right.Value,
+				BinaryOperator.Subtract => left.Value - right.Value,
+				BinaryOperator.Multiply => left.Value * right.Value,
+				BinaryOperator.Divide => right.Value != 0 ? left.Value / right.Value : null,
+				BinaryOperator.Modulo => right.Value != 0 ? left.Value % right.Value : null,
+				BinaryOperator.BitwiseAnd => left.Value & right.Value,
+				BinaryOperator.BitwiseOr => left.Value | right.Value,
+				BinaryOperator.BitwiseXor => left.Value ^ right.Value,
+				BinaryOperator.LeftShift => left.Value << (int)right.Value,
+				BinaryOperator.RightShift => left.Value >> (int)right.Value,
+				BinaryOperator.Equal => left.Value == right.Value ? 1 : 0,
+				BinaryOperator.NotEqual => left.Value != right.Value ? 1 : 0,
+				BinaryOperator.LessThan => left.Value < right.Value ? 1 : 0,
+				BinaryOperator.GreaterThan => left.Value > right.Value ? 1 : 0,
+				BinaryOperator.LessOrEqual => left.Value <= right.Value ? 1 : 0,
+				BinaryOperator.GreaterOrEqual => left.Value >= right.Value ? 1 : 0,
+				BinaryOperator.LogicalAnd => (left.Value != 0 && right.Value != 0) ? 1 : 0,
+				BinaryOperator.LogicalOr => (left.Value != 0 || right.Value != 0) ? 1 : 0,
+				_ => null
+			};
 		}
 
 		return null;

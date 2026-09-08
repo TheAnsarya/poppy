@@ -52,6 +52,12 @@ public sealed class Symbol {
 	public bool IsExported { get; set; }
 
 	/// <summary>
+	/// The bank number this symbol was defined in, or -1 if not banked.
+	/// Used to resolve cross-bank long (24-bit) references.
+	/// </summary>
+	public int Bank { get; set; } = -1;
+
+	/// <summary>
 	/// Creates a new symbol.
 	/// </summary>
 	/// <param name="name">The name of the symbol.</param>
@@ -379,4 +385,3 @@ public sealed class SemanticError {
 	/// <inheritdoc />
 	public override string ToString() => $"{Location}: error: {Message}";
 }
-
