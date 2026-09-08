@@ -335,14 +335,31 @@ public sealed class SemanticAnalyzer : IAstVisitor<object?> {
 	/// are likewise left to pass 1.
 	/// </summary>
 	private void PreRegisterConstants(ProgramNode program) {
-		foreach (var statement in program.Statements) {
-			if (statement is not DirectiveNode dir) continue;
-			if (!dir.Name.Equals("equ", StringComparison.OrdinalIgnoreCase)) continue;
-			if (dir.Arguments.Count < 2 || dir.Arguments[0] is not IdentifierNode id) continue;
-			if (SymbolTable.TryGetSymbol(id.Name, out _)) continue;
-			var value = EvaluateExpression(dir.Arguments[1]);
-			if (value.HasValue) {
-				SymbolTable.Define(id.Name, SymbolType.Constant, value, dir.Location);
+		PreRegisterConstants(program.Statements);
+	}
+
+	private void PreRegisterConstants(IEnumerable<StatementNode> statements) {
+		foreach (var statement in statements) {
+			switch (statement) {
+				case DirectiveNode dir when dir.Name.Equals("equ", StringComparison.OrdinalIgnoreCase):
+					if (dir.Arguments.Count >= 2
+						&& dir.Arguments[0] is IdentifierNode id
+						&& !SymbolTable.TryGetSymbol(id.Name, out _)) {
+						var value = EvaluateExpression(dir.Arguments[1]);
+						if (value.HasValue) {
+							SymbolTable.Define(id.Name, SymbolType.Constant, value, dir.Location);
+						}
+					}
+					break;
+				case ConditionalNode conditional:
+					PreRegisterConstants(conditional.ThenBlock);
+					foreach (var (_, block) in conditional.ElseIfBranches) {
+						PreRegisterConstants(block);
+					}
+					if (conditional.ElseBlock is not null) {
+						PreRegisterConstants(conditional.ElseBlock);
+					}
+					break;
 			}
 		}
 	}

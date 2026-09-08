@@ -9,6 +9,7 @@
 // label by one byte per occurrence.
 
 using Poppy.Core.Arch;
+using Poppy.Core.CodeGen;
 using Poppy.Core.Lexer;
 using Poppy.Core.Parser;
 using Poppy.Core.Semantics;
@@ -20,6 +21,38 @@ namespace Poppy.Tests.Semantics;
 /// code generator, keeping label values aligned with emitted code.
 /// </summary>
 public sealed class SizingDriftRegressionTests {
+	[Fact]
+	public void Wdc65816_Jsl_EmittedBytesSymbolsMapAndListingAgree() {
+		var source = @"
+.snes
+.bank 0
+.org $8000
+start:
+    jsl target
+after_jsl:
+    nop
+target:
+    rtl
+";
+		var lexer = new Poppy.Core.Lexer.Lexer(source, "jsl.pasm");
+		var program = new Poppy.Core.Parser.Parser(lexer.Tokenize()).Parse();
+		var analyzer = new SemanticAnalyzer(TargetArchitecture.WDC65816);
+		analyzer.Analyze(program);
+		var listing = new ListingGenerator();
+		var generator = new CodeGenerator(analyzer, TargetArchitecture.WDC65816, listingGenerator: listing);
+		var code = generator.Generate(program);
+
+		Assert.False(analyzer.HasErrors);
+		Assert.False(generator.HasErrors);
+		Assert.Equal(0x8004, analyzer.SymbolTable.Symbols["after_jsl"].Value);
+		Assert.Equal([0x22, 0x05, 0x80, 0x00, 0xea, 0x6b], code);
+
+		var map = new MemoryMapGenerator(generator.Segments, analyzer.SymbolTable, TargetArchitecture.WDC65816).Generate();
+		Assert.Contains("$8004  after_jsl", map);
+		var listingText = listing.Generate(analyzer.SymbolTable);
+		Assert.Contains("22 05 80 00", listingText);
+	}
+
 	private static SemanticAnalyzer Analyze(string source) {
 		var lexer = new Poppy.Core.Lexer.Lexer(source, "test.pasm");
 		var tokens = lexer.Tokenize();
@@ -93,6 +126,27 @@ FOO = $43
         ";
 		var analyzer = Analyze(source);
 
+		Assert.Equal(0x8006, analyzer.SymbolTable.Symbols["after"].Value);
+	}
+
+	[Fact]
+	public void ConditionalForwardConstant_ZeroPageSizing_DoesNotDriftLabels() {
+		var source = @"
+.snes
+.org $8000
+.if 1
+SAME_DP = $00F0
+.endif
+start:
+    sep #$20
+    lda #$00
+    sta SAME_DP
+after:
+    nop
+";
+		var analyzer = Analyze(source);
+
+		// sep(2) + lda #imm(2) + sta direct-page(2) = $8006.
 		Assert.Equal(0x8006, analyzer.SymbolTable.Symbols["after"].Value);
 	}
 
