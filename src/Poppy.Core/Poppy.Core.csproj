@@ -14,6 +14,7 @@
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<TreatWarningsAsErrors>true</TreatWarningsAsErrors>
 		<WarningLevel>9999</WarningLevel>
+		<SixLaborsLicenseFile Condition="'$(SixLaborsLicenseFile)' == ''">$(SIXLABORS_LICENSE_FILE)</SixLaborsLicenseFile>
 	</PropertyGroup>
 
 	<ItemGroup>
@@ -39,7 +40,7 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<PackageReference Include="SixLabors.ImageSharp" Version="3.1.11" />
+		<PackageReference Include="SixLabors.ImageSharp" Version="4.1.3" />
 		<PackageReference Include="StreamHash" Version="1.10.0" />
 	</ItemGroup>
 
@@ -48,4 +49,3 @@
 	</ItemGroup>
 
 </Project>
-
