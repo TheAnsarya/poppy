@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 // Parser.cs - Assembly Source Parser
 // Poppy Compiler - Multi-system Assembly Compiler
 // ============================================================================
@@ -73,6 +73,11 @@ public sealed class Parser {
 
 		// Directive (starts with .)
 		if (Check(TokenType.Directive)) {
+			// A dot-prefixed token followed by ':' is a dot-local label
+			// definition (e.g. ".sib:"), not a directive.
+			if (CheckNext(TokenType.Colon)) {
+				return ParseLabelOrIdentifier();
+			}
 			return ParseDirective();
 		}
 
@@ -211,10 +216,28 @@ public sealed class Parser {
 			return new DirectiveNode(token.Location, "equ", [new IdentifierNode(token.Location, token.Text), value]);
 		}
 
+		// Dotless data directives (WLA-65816 style): db, dw, dl
+		if (IsDotlessDataDirective(token.Text)) {
+			List<ExpressionNode> dataArgs = [];
+
+			if (!IsAtEndOfStatement()) {
+				dataArgs.Add(ParseExpression());
+
+				// Parse additional comma-separated arguments
+				while (Match(TokenType.Comma)) {
+					dataArgs.Add(ParseExpression());
+				}
+			}
+
+			ExpectEndOfStatement();
+			return new DirectiveNode(token.Location, token.Text.ToLowerInvariant(), dataArgs);
+		}
+
 		// Macro invocations MUST start with @
 		if (!isLocal) {
 			throw new ParseException(
-				$"Unexpected identifier '{token.Text}'. Did you mean '@{token.Text}' for a macro invocation?",
+				$"Unknown instruction or macro '{token.Text}'. It is not a mnemonic for the "
+				+ $"current target; if it is a macro invocation, write it as '@{token.Text}'.",
 				token.Location);
 		}
 
@@ -244,6 +267,15 @@ public sealed class Parser {
 		Advance();             // consume the colon
 		var isLocal = token.Text.StartsWith('@');
 		return new LabelNode(token.Location, token.Text, isLocal);
+	}
+
+	/// <summary>
+	/// Checks if an identifier is a dotless data directive (db, dw, dl).
+	/// </summary>
+	private static bool IsDotlessDataDirective(string text) {
+		return text.Equals("db", StringComparison.OrdinalIgnoreCase)
+			|| text.Equals("dw", StringComparison.OrdinalIgnoreCase)
+			|| text.Equals("dl", StringComparison.OrdinalIgnoreCase);
 	}
 
 	private StatementNode ParseInstruction() {
@@ -1230,7 +1262,11 @@ public sealed class Parser {
 		}
 
 		// Identifier
-		if (Check(TokenType.Identifier) || Check(TokenType.Mnemonic)) {
+		// Dot-local label references (e.g. the "beq .sib" operand) tokenize
+		// as Directive tokens (the lexer's dot-prefix rule); accept them as
+		// identifiers here so branch/jump operands resolve. Directive
+		// STATEMENTS are handled earlier at the statement level.
+		if (Check(TokenType.Identifier) || Check(TokenType.Mnemonic) || Check(TokenType.Directive)) {
 			var token = Advance();
 			return new IdentifierNode(token.Location, token.Text);
 		}

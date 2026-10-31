@@ -1856,7 +1856,20 @@ main_loop:
 		try {
 			program = parser.Parse();
 		} catch (ParseException ex) {
-			Console.Error.WriteLine($"{inputFile}:{ex.Location.Line}:{ex.Location.Column}: error: {ex.Message}");
+			Console.Error.WriteLine($"{ex.Location.FilePath}:{ex.Location.Line}:{ex.Location.Column}: error: {ex.Message}");
+			return 1;
+		}
+
+		// Parser.Parse() recovers from errors and keeps going so it can report more
+		// than one per run; the errors it collected must still fail the build. Without
+		// this, a statement the parser could not understand (an unknown mnemonic, an
+		// unsupported macro invocation syntax) is silently dropped from the output and
+		// the assembler reports success.
+		if (parser.HasErrors) {
+			foreach (var error in parser.Errors) {
+				Console.Error.WriteLine($"{error.Location.FilePath}:{error.Location.Line}:{error.Location.Column}: error: {error.Message}");
+			}
+
 			return 1;
 		}
 
@@ -1871,10 +1884,20 @@ main_loop:
 
 		if (analyzer.HasErrors) {
 			foreach (var error in analyzer.Errors) {
-				Console.Error.WriteLine($"{inputFile}:{error.Location.Line}:{error.Location.Column}: error: {error.Message}");
+				Console.Error.WriteLine($"{error.Location.FilePath}:{error.Location.Line}:{error.Location.Column}: error: {error.Message}");
 			}
 
 			return 1;
+		}
+
+		// Warnings don't fail the build, but analyzer.Warnings was never
+		// printed anywhere on this path -- SemanticAnalyzer collected them
+		// into a list nothing read, so any warning-only diagnostic (e.g. the
+		// #386 width-inference-at-branch-target hazard) was silently
+		// unreachable from the CLI regardless of how well the analysis
+		// itself worked.
+		foreach (var warning in analyzer.Warnings) {
+			Console.Error.WriteLine($"{warning.Location.FilePath}:{warning.Location.Line}:{warning.Location.Column}: warning: {warning.Message}");
 		}
 
 		if (options.Verbose) {
@@ -1915,7 +1938,7 @@ main_loop:
 
 		if (generator.HasErrors) {
 			foreach (var error in generator.Errors) {
-				Console.Error.WriteLine($"{inputFile}:{error.Location.Line}:{error.Location.Column}: error: {error.Message}");
+				Console.Error.WriteLine($"{error.Location.FilePath}:{error.Location.Line}:{error.Location.Column}: error: {error.Message}");
 			}
 
 			return 1;

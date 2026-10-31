@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 // CodeGenerator.cs - Binary Code Generation
 // Poppy Compiler - Multi-system Assembly Compiler
 // ============================================================================
@@ -41,8 +41,31 @@ public sealed class CodeGenerator : IAstVisitor<object?>, ICodeEmitter {
 	private long _bankRomOffset = -1;     // ROM file offset of current bank start
 	private long _bankCpuBase = -1;       // CPU base address of banked window
 
+	// Per-bank saved address cursor, keyed by bank number. A `.bank N` with no
+	// following `.org` must resume from wherever bank N's own code last left
+	// off, not from wherever some OTHER bank happened to leave `_currentAddress`
+	// (that mismatch was a real silent-corruption bug, see poppy#390: labels
+	// and bytes disagreed with each other after a bank round-trip because this
+	// dictionary didn't exist and `_currentAddress` was reset unconditionally
+	// on every `.bank`, discarding that bank's own prior progress).
+	private readonly Dictionary<int, long> _bankCursors = new();
+
 	// 65816 M/X flag tracking for correct immediate operand sizes (profile-owned)
 	private ProcessorState? _processorState;
+
+	/// <summary>
+	/// Declared-entry M/X snapshot (last explicit .a8/.a16/.i8/.i16 directive).
+	/// Labels following a return instruction reset the inferred state to this
+	/// snapshot instead of leaking the previous routine's tail mode.
+	/// </summary>
+	private bool _declaredAccumulator16Bit;
+	private bool _declaredIndex16Bit;
+
+	/// <summary>
+	/// True when the previous instruction was a return (rts/rtl/rti/brk); the
+	/// next label resets the inferred mode to the declared snapshot.
+	/// </summary>
+	private bool _modeResetPending;
 
 	/// <summary>
 	/// Gets all code generation errors.
@@ -117,6 +140,12 @@ public sealed class CodeGenerator : IAstVisitor<object?>, ICodeEmitter {
 		_currentAddress = 0;
 		_currentSegment = null;
 		_segments.Clear();
+		// Fresh M/X inference per Generate call (the analyzer resets per pass;
+		// the codegen must not start with a previous run's tail mode).
+		_processorState = _profile.CreateProcessorState();
+		_declaredAccumulator16Bit = false;
+		_declaredIndex16Bit = false;
+		_modeResetPending = false;
 
 		// Generate code for all statements
 		foreach (var statement in program.Statements) {
@@ -199,6 +228,27 @@ public sealed class CodeGenerator : IAstVisitor<object?>, ICodeEmitter {
 	/// <inheritdoc />
 	public object? VisitLabel(LabelNode node) {
 		EnsureSegment(node.Location);
+
+		// Mirror the analyzer's mode reset at labels following a return:
+		// the label is an external entry point, so the inferred M/X state
+		// resets to the declared snapshot instead of leaking the previous
+		// routine's tail mode.
+		if (_modeResetPending && _processorState is not null) {
+			_processorState.AccumulatorIs16Bit = _declaredAccumulator16Bit;
+			_processorState.IndexIs16Bit = _declaredIndex16Bit;
+			_modeResetPending = false;
+		}
+
+		// Track the current scope so dot-local references resolve to the
+		// enclosing plain label's scoped fullName. The layout's Define
+		// updates CurrentScope while walking the labels; the codegen must
+		// mirror it, or every dot-local reference resolves against the
+		// whole-program FINAL scope (the 649 "Cannot evaluate" errors).
+		var name = node.Name;
+		if (name.Length > 0 && name[0] != '.' && name[0] != '@'
+			&& name[0] != '+' && name[0] != '-') {
+			_analyzer.SymbolTable.CurrentScope = name;
+		}
 		return null;
 	}
 
@@ -351,16 +401,81 @@ public sealed class CodeGenerator : IAstVisitor<object?>, ICodeEmitter {
 				// Emit operand based on size
 				// For 65816 immediate mode, size depends on M/X flags
 				var operandSize = _profile.GetOperandSize(mnemonic, addressingMode, encoding.Size, _processorState);
-				EmitValue(operandValue.Value, operandSize, node.SizeSuffix);
+
+				// A 24-bit memory operand must fit the resolved encoding. If the
+				// mode has no long form (e.g. 65816 "sta abs,y" / "stx abs"),
+				// fail loud instead of silently dropping the bank byte, which
+				// produced wrong-address writes on real hardware (issue #379).
+				if (operandValue.Value > 0xffff && operandSize < 3
+					&& addressingMode != AddressingMode.Immediate) {
+					_errors.Add(new CodeError(
+						$"Operand ${operandValue.Value:X6} does not fit the {addressingMode} encoding ({operandSize} operand bytes); the instruction has no long form for this mode",
+						node.Location));
+				}
+
+				// A size suffix narrower than the selected encoding truncates the
+				// operand without shortening the opcode, so the CPU decodes into
+				// the following instruction. This is the mirror of the check
+				// above: there a long form did not exist, here one was chosen and
+				// then undercut (e.g. "sta.w $7E1234,x" resolves to the long
+				// indexed opcode $9f and then emits only two operand bytes).
+				// Immediate is exempt - there the suffix legitimately overrides
+				// the M/X-flag-derived width (issue #385).
+				var suffixBytes = node.SizeSuffix switch {
+					'b' => 1,
+					'w' => 2,
+					'l' => 3,
+					_ => 0
+				};
+
+				if (suffixBytes > 0 && suffixBytes < operandSize
+					&& addressingMode != AddressingMode.Immediate) {
+					_errors.Add(new CodeError(
+						$"Size suffix '.{node.SizeSuffix}' requests a {suffixBytes}-byte operand, but ${operandValue.Value:X6} resolved to the {addressingMode} encoding, which takes {operandSize}; emitting it would truncate the instruction",
+						node.Location));
+				}
+
+				// Cross-bank long references: fold the target symbol's bank
+				// into the bank byte of the 24-bit operand
+				var effectiveValue = operandValue.Value;
+				if ((operandSize >= 3 || node.SizeSuffix == 'l') && node.Operand is IdentifierNode operandId) {
+					effectiveValue = ApplySymbolBank(operandId, effectiveValue);
+				}
+
+				EmitValue(effectiveValue, operandSize, node.SizeSuffix);
 			}
 
 			// Track processor flag changes (e.g., 65816 REP/SEP)
 			_profile.UpdateProcessorFlags(mnemonic, operandValue, _processorState);
 		}
 
+		// A return instruction ends the linear fall-through: the next label
+		// is an external entry point whose mode must reset to the declared
+		// snapshot (handled in VisitLabel). Same set as the analyzer:
+		// rts/rtl/rti/brk only — jmp/bra targets keep the linear mode
+		// (same-routine continuation points). Deliberately outside the
+		// operand block: returns are implied instructions with no operand.
+		if (IsReturnInstruction(mnemonic)) {
+			_modeResetPending = true;
+		}
+
 		RecordListingEntry(instructionStartAddress, node.Location);
 
 		return null;
+	}
+
+	/// <summary>
+	/// Returns true for 65816 instructions that unconditionally end the linear
+	/// fall-through and transfer control to an external/call site: rts, rtl,
+	/// rti, brk. jmp/jml/bra/brl are deliberately excluded (same-routine
+	/// continuation targets keep the linear mode inference). Mirrors the
+	/// analyzer's IsReturnInstruction.
+	/// </summary>
+	private static bool IsReturnInstruction(string mnemonic) {
+		return mnemonic.Equals("rts", StringComparison.OrdinalIgnoreCase)
+			|| mnemonic.Equals("rtl", StringComparison.OrdinalIgnoreCase)
+			|| mnemonic.Equals("rti", StringComparison.OrdinalIgnoreCase)
+			|| mnemonic.Equals("brk", StringComparison.OrdinalIgnoreCase);
 	}
 
 	/// <summary>
@@ -512,6 +627,11 @@ public sealed class CodeGenerator : IAstVisitor<object?>, ICodeEmitter {
 			case "i16":
 				if (_processorState is not null) {
 					_profile.TryHandleProcessorDirective(node.Name.ToLowerInvariant(), _processorState);
+					// Snapshot the declared entry state so labels following a
+					// return instruction reset to it instead of leaking the
+					// previous routine's tail mode.
+					_declaredAccumulator16Bit = _processorState.AccumulatorIs16Bit;
+					_declaredIndex16Bit = _processorState.IndexIs16Bit;
 				}
 				break;
 
@@ -669,6 +789,21 @@ public sealed class CodeGenerator : IAstVisitor<object?>, ICodeEmitter {
 		if (value.HasValue) {
 			_currentAddress = value.Value;
 
+			// 24-bit .org on banked targets (e.g., SNES LoROM $018000 = bank 1, $8000):
+			// update the bank context so the segment lands at the mapped ROM offset
+			if (_profile.TryDecomposeBankedAddress(value.Value, out var orgBank, out var orgOffset)) {
+				_currentBank = orgBank;
+
+				// Auto-detect bank size if not explicitly set
+				if (_bankSize == 0) {
+					_bankSize = _profile.GetBankSize(_analyzer);
+				}
+
+				_bankRomOffset = (long)orgBank * _bankSize;
+				_bankCpuBase = GetBankCpuBase();
+				_currentAddress = orgOffset;
+			}
+
 			// Create a new segment at the new address
 			_currentSegment = new OutputSegment(_currentAddress);
 
@@ -712,6 +847,15 @@ public sealed class CodeGenerator : IAstVisitor<object?>, ICodeEmitter {
 			return;
 		}
 
+		// Save the OUTGOING bank's cursor before switching away from it, so a
+		// later `.bank <that bank>` with no `.org` resumes where it left off
+		// instead of picking up whatever address this new bank ends at
+		// (poppy#390 -- the two were unrelated numbers and neither pass agreed
+		// with the other, corrupting both the symbol table and the bytes).
+		if (_currentBank >= 0) {
+			_bankCursors[_currentBank] = _currentAddress;
+		}
+
 		_currentBank = bankNumber;
 
 		// Auto-detect bank size if not explicitly set
@@ -722,10 +866,24 @@ public sealed class CodeGenerator : IAstVisitor<object?>, ICodeEmitter {
 		_bankRomOffset = (long)bankNumber * _bankSize;
 		_bankCpuBase = GetBankCpuBase();
 
-		// Create a new segment at the bank's ROM offset
-		_currentAddress = _bankCpuBase >= 0 ? _bankCpuBase : _bankRomOffset;
+		// Resume this bank's own previously-saved cursor if it has one;
+		// otherwise (first visit) default to the bank's CPU base, same as
+		// before. An explicit `.org` right after `.bank N` still overrides
+		// this via HandleOrgDirective, which runs after this method returns.
+		_currentAddress = _bankCursors.TryGetValue(bankNumber, out var savedAddress)
+			? savedAddress
+			: (_bankCpuBase >= 0 ? _bankCpuBase : _bankRomOffset);
+
+		// The new segment's ROM file offset must account for how far into
+		// the bank `_currentAddress` already is on a resume (poppy#390 part
+		// 2: getting `_currentAddress` right above isn't enough on its own
+		// -- without this, every resumed bank's bytes still landed at the
+		// bank's very first file byte, silently overwriting whatever was
+		// already there, even though the symbol table was by then correct).
+		// Mirrors HandleOrgDirective's own offsetInBank computation above.
+		var offsetInBank = _bankCpuBase >= 0 ? _currentAddress - _bankCpuBase : 0L;
 		_currentSegment = new OutputSegment(_currentAddress) {
-			RomOffset = _bankRomOffset,
+			RomOffset = _bankRomOffset + offsetInBank,
 			Bank = _currentBank
 		};
 		_segments.Add(_currentSegment);
@@ -815,7 +973,14 @@ public sealed class CodeGenerator : IAstVisitor<object?>, ICodeEmitter {
 		foreach (var arg in node.Arguments) {
 			var value = _analyzer.EvaluateExpression(arg);
 			if (value.HasValue) {
-				EmitValue(value.Value, bytes, null);
+				var longValue = value.Value;
+
+				// Cross-bank symbol references include the symbol's bank byte
+				if (bytes >= 3 && arg is IdentifierNode idNode) {
+					longValue = ApplySymbolBank(idNode, longValue);
+				}
+
+				EmitValue(longValue, bytes, null);
 			} else {
 				_errors.Add(new CodeError(
 					"Cannot evaluate .long argument",
@@ -825,6 +990,21 @@ public sealed class CodeGenerator : IAstVisitor<object?>, ICodeEmitter {
 				}
 			}
 		}
+	}
+
+	/// <summary>
+	/// Folds a referenced symbol's bank into a 16-bit value to form a 24-bit
+	/// banked address. Returns the value unchanged when the symbol is not
+	/// banked or the value already carries bank bits.
+	/// </summary>
+	private long ApplySymbolBank(IdentifierNode idNode, long value) {
+		if (value >= 0 && value <= 0xffff
+			&& _analyzer.SymbolTable.TryGetSymbol(idNode.Name, out var symbol)
+			&& symbol is { Bank: >= 0 }) {
+			return value | ((long)symbol.Bank << 16);
+		}
+
+		return value;
 	}
 
 	/// <summary>
